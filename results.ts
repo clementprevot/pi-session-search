@@ -28,6 +28,8 @@ export interface GroupOptions {
 	extraRoots: string[];
 	/** Only sessions born in this cwd (undefined = all). */
 	currentCwd?: string;
+	/** Drop sessions born in this cwd. */
+	excludeCwd?: string;
 }
 
 export function groupHits(hits: SearchHit[], meta: SessionMeta, options: GroupOptions): SessionResult[] {
@@ -36,6 +38,7 @@ export function groupHits(hits: SearchHit[], meta: SessionMeta, options: GroupOp
 		const entry = meta.sessions[hit.doc.sessionPath];
 		if (!entry) continue;
 		if (options.currentCwd && entry.cwd && entry.cwd !== options.currentCwd) continue;
+		if (options.excludeCwd && entry.cwd === options.excludeCwd) continue;
 		if (
 			!options.includeExtraRoots &&
 			options.extraRoots.some((root) => hit.doc.sessionPath.startsWith(root))

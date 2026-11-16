@@ -15,8 +15,8 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import { type Doc, type SessionMeta } from "./indexer.ts";
 import { SessionSearchPicker } from "./picker.ts";
@@ -71,14 +71,64 @@ export function cwdDirName(cwd: string): string {
 	return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
-/** First JSONL line holds the session header, including the cwd it was born in. */
-export function headerCwd(file: string): string | undefined {
+function readHeaderLine(file: string): { cwd?: unknown; id?: unknown } | undefined {
 	try {
-		const firstLine = readFileSync(file, "utf8").slice(0, 4096).split("\n")[0];
-		const header = JSON.parse(firstLine);
-		return typeof header?.cwd === "string" ? header.cwd : undefined;
+		return JSON.parse(readFileSync(file, "utf8").slice(0, 4096).split("\n")[0]);
 	} catch {
 		return undefined;
+	}
+}
+
+/** First JSONL line holds the session header, including the cwd it was born in. */
+export function headerCwd(file: string): string | undefined {
+	const cwd = readHeaderLine(file)?.cwd;
+	return typeof cwd === "string" ? cwd : undefined;
+}
+
+const SUBAGENT_ARTIFACT_SUFFIX = /^_(?:input\.md|output\.md|meta\.json|transcript\.jsonl)$/;
+
+function parentSessionId(metaFile: string): string | undefined {
+	try {
+		return JSON.parse(readFileSync(metaFile, "utf8")).parentSessionId;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Paths, relative to a per-cwd sessions dir, that belong to a session beside its
+ * file: its `<file>/` dir (subagent runs, forks), its subagent-artifacts runs, and its agent-browser screenshots.
+ */
+export function findCompanions(dir: string, file: string, id: string): string[] {
+	const found = [basename(file, ".jsonl"), join(".pi-agent-browser-artifacts", id)].filter((rel) =>
+		existsSync(join(dir, rel)),
+	);
+	const artifactsDir = join(dir, "subagent-artifacts");
+	if (!existsSync(artifactsDir)) return found;
+	const names = readdirSync(artifactsDir);
+	for (const meta of names.filter((name) => name.endsWith("_meta.json"))) {
+		if (parentSessionId(join(artifactsDir, meta)) !== id) continue;
+		const run = meta.slice(0, -"_meta.json".length);
+		for (const name of names) {
+			if (name.startsWith(run) && SUBAGENT_ARTIFACT_SUFFIX.test(name.slice(run.length))) {
+				found.push(join("subagent-artifacts", name));
+			}
+		}
+	}
+	return found;
+}
+
+/** Best effort: a companion whose destination already exists stays where it is. */
+function moveCompanions(fromDir: string, toDir: string, file: string, id: string): void {
+	for (const rel of findCompanions(fromDir, file, id)) {
+		const target = join(toDir, rel);
+		if (existsSync(target)) continue;
+		try {
+			mkdirSync(dirname(target), { recursive: true });
+			renameSync(join(fromDir, rel), target);
+		} catch {
+			// the companion stays in the archive, where a later restore can still find it
+		}
 	}
 }
 
@@ -131,7 +181,7 @@ function stripTagInFile(file: string): void {
 	}
 }
 
-/** Move an archived session back into the live tree; returns the new path. */
+/** Move an archived session and its companions back into the live tree; returns the new path. */
 function restoreFromArchive(archivedFile: string): string | undefined {
 	const index = readArchiveIndex();
 	const rel = Object.keys(index).find((key) => join(archiveRoot(), key) === archivedFile);
@@ -140,7 +190,11 @@ function restoreFromArchive(archivedFile: string): string | undefined {
 	const targetDir = join(sessionsRoot(), cwdDirName(cwd));
 	mkdirSync(targetDir, { recursive: true });
 	const target = join(targetDir, basename(archivedFile));
-	if (!existsSync(target)) renameSync(archivedFile, target);
+	if (!existsSync(target)) {
+		renameSync(archivedFile, target);
+		const id = readHeaderLine(target)?.id;
+		if (typeof id === "string") moveCompanions(dirname(archivedFile), targetDir, archivedFile, id);
+	}
 	if (rel) {
 		const next = readArchiveIndex();
 		delete next[rel];
@@ -411,6 +465,83 @@ export default function sessionSearch(pi: ExtensionAPI) {
 		},
 	});
 
+	type Notify = ExtensionCommandContext["ui"]["notify"];
+
+	async function loadPickerData(notify: Notify) {
+		try {
+			await ensureIndexed();
+		} catch (error) {
+			notify(`Index scan failed: ${error instanceof Error ? error.message : error}`, "warning");
+			return undefined;
+		}
+		const paths = storePaths(join(getAgentDir(), "session-search"));
+		const meta: SessionMeta = loadMeta(paths);
+		const docs = loadDocs(paths, meta);
+		if (docs.length === 0) {
+			notify("No sessions indexed yet", "info");
+			return undefined;
+		}
+		const config = loadConfig();
+		const roots = [
+			{ path: sessionsRoot(), label: "sessions" },
+			...config.filter((r) => r.path !== sessionsRoot()).map((r) => ({ path: r.path, label: r.label ?? cwdBasename(r.path) })),
+		];
+		return { index: buildIndex(docs), meta, roots, extraRoots: config.map((r) => r.path) };
+	}
+
+	interface PickRequest {
+		version: 1;
+		requestId: string;
+		ui: ExtensionCommandContext["ui"];
+		cwd?: string;
+		excludeCwd?: string;
+		title?: string;
+	}
+
+	/** The picked live session file (archived ones are restored first), or null. */
+	async function pickForRequest(request: PickRequest): Promise<string | null> {
+		const data = await loadPickerData(request.ui.notify.bind(request.ui));
+		if (!data) return null;
+		const picked = await request.ui.custom<string | null>(
+			(tui, theme, keybindings, done) =>
+				new SessionSearchPicker({
+					index: data.index,
+					meta: data.meta,
+					roots: data.roots,
+					extraRootPaths: data.extraRoots,
+					currentCwd: request.cwd ?? "",
+					excludeCwd: request.excludeCwd,
+					title: request.title,
+					selectHint: "select",
+					theme,
+					tui,
+					keybindings,
+					onSelect: (path) => done(path),
+					onJump: (path) => done(path),
+					onCancel: () => done(null),
+				}),
+		);
+		if (!picked || !picked.startsWith(archiveRoot())) return picked ?? null;
+		const restored = existsSync(picked) ? restoreFromArchive(picked) : undefined;
+		if (!restored) request.ui.notify("Could not restore that archived session", "warning");
+		return restored ?? null;
+	}
+
+	// Picker for other extensions. The ack goes out before any await, so the caller
+	// knows within its timeout that the picker exists; the result then carries the
+	// chosen path, or null on cancel.
+	pi.events.on("session-search:rpc:v1:pick", async (data: unknown) => {
+		const request = data as PickRequest | undefined;
+		if (request?.version !== 1 || typeof request.requestId !== "string" || typeof request.ui?.custom !== "function") return;
+		pi.events.emit(`session-search:rpc:v1:ack:${request.requestId}`, {});
+		let path: string | null = null;
+		try {
+			path = await pickForRequest(request);
+		} finally {
+			pi.events.emit(`session-search:rpc:v1:result:${request.requestId}`, { path });
+		}
+	});
+
 	pi.registerCommand("search", {
 		description: "Search session contents (prompts and answers) across projects and archives",
 		handler: async (args, ctx) => {
@@ -418,26 +549,9 @@ export default function sessionSearch(pi: ExtensionAPI) {
 				await deepSearchCommand(args.trim().slice("--deep".length), ctx);
 				return;
 			}
-			try {
-				await ensureIndexed();
-			} catch (error) {
-				ctx.ui.notify(`Index scan failed: ${error instanceof Error ? error.message : error}`, "warning");
-				return;
-			}
-			const paths = storePaths(join(getAgentDir(), "session-search"));
-			const meta: SessionMeta = loadMeta(paths);
-			const docs = loadDocs(paths, meta);
-			if (docs.length === 0) {
-				ctx.ui.notify("No sessions indexed yet", "info");
-				return;
-			}
-			const index = buildIndex(docs);
-			const config = loadConfig();
-			const roots = [
-				{ path: sessionsRoot(), label: "sessions" },
-				...config.filter((r) => r.path !== sessionsRoot()).map((r) => ({ path: r.path, label: r.label ?? cwdBasename(r.path) })),
-			];
-			const extraRoots = config.map((r) => r.path);
+			const data = await loadPickerData(ctx.ui.notify.bind(ctx.ui));
+			if (!data) return;
+			const { index, meta, roots, extraRoots } = data;
 
 			let chosen: string | { path: string; entryId?: string } | undefined;
 			if (ctx.mode === "tui") {

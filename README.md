@@ -27,9 +27,11 @@ In the picker:
 
 `/search --deep <topic>` re-ranks the top candidates by spawning a headless pi subprocess locally (it can take up to 3 minutes) and lets you pick from its top 5, each with a one-line justification.
 
-When the picked session file lives in the archive (from [@clementprevot/pi-session-archive](https://github.com/clementprevot/pi-session-archive)), it is restored to the live sessions tree first, then resumed.
+When the picked session file lives in the archive (from [@clementprevot/pi-session-archive](https://github.com/clementprevot/pi-session-archive)), it is restored to the live sessions tree first, with its subagent runs and screenshots, then resumed.
 
 The agent-facing `search_sessions` tool answers "where did we talk about X?" and returns the top matching sessions with snippets and their file paths; it only reports, it never switches sessions.
+
+Other extensions can borrow the picker to let you choose a session, over Pi's event bus. [@clementprevot/pi-session-relocate](https://github.com/clementprevot/pi-session-relocate) uses it for `/migrate`. The caller emits `session-search:rpc:v1:pick` with `{ version: 1, requestId, ui, cwd?, excludeCwd?, title? }`, where `ui` is its command context's `ctx.ui`. This extension answers at once on `session-search:rpc:v1:ack:<requestId>`, so a caller that gets no ack within a short timeout knows the picker is not installed. Once you pick, it sends `{ path }` on `session-search:rpc:v1:result:<requestId>`: the session file, or `null` if you cancel. An archived session is restored to the live sessions tree before its path is returned.
 
 ## Configuration
 

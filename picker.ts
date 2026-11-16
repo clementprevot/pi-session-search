@@ -37,6 +37,9 @@ export class SessionSearchPicker implements Component {
 	private readonly tui: TUI;
 	private readonly kb: KeybindingsManager;
 	private readonly currentCwd: string;
+	private readonly excludeCwd: string | undefined;
+	private readonly title: string;
+	private readonly selectHint: string;
 	private readonly searchInput = new Input({ prompt: "search: " });
 	private readonly onSelect: (sessionPath: string) => void;
 	private readonly onJump: (sessionPath: string, entryId: string | undefined) => void;
@@ -64,6 +67,11 @@ export class SessionSearchPicker implements Component {
 		onJump: (sessionPath: string, entryId: string | undefined) => void;
 		/** Session working directory, for the current-dir scope. */
 		currentCwd: string;
+		/** Hide sessions born here; the current-dir scope is then pointless and tab is disabled. */
+		excludeCwd?: string;
+		title?: string;
+		/** Footer label for enter, "resume" by default. */
+		selectHint?: string;
 		onCancel: () => void;
 	}) {
 		this.index = options.index;
@@ -71,6 +79,9 @@ export class SessionSearchPicker implements Component {
 		this.roots = options.roots;
 		this.extraRootPaths = options.extraRootPaths;
 		this.currentCwd = options.currentCwd;
+		this.excludeCwd = options.excludeCwd;
+		this.title = options.title ?? "Search sessions";
+		this.selectHint = options.selectHint ?? "resume";
 		this.theme = options.theme;
 		this.tui = options.tui;
 		this.kb = options.keybindings;
@@ -87,6 +98,7 @@ export class SessionSearchPicker implements Component {
 			includeExtraRoots: this.includeExtraRoots,
 			extraRoots: this.extraRootPaths,
 			currentCwd: this.scope === "current" ? this.currentCwd : undefined,
+			excludeCwd: this.excludeCwd,
 		});
 		if (this.sortMode === "date") {
 			this.results.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -140,6 +152,7 @@ export class SessionSearchPicker implements Component {
 			return;
 		}
 		if (this.kb.matches(data, "tui.input.tab")) {
+			if (this.excludeCwd) return;
 			this.scope = this.scope === "current" ? "all" : "current";
 			this.rebuild();
 			return;
@@ -183,10 +196,10 @@ export class SessionSearchPicker implements Component {
 		const lines: string[] = [];
 		const border = (s: string) => this.theme.fg("accent", s);
 		lines.push(...new DynamicBorder(border).render(width));
-		const scopeLabel = this.scope === "current" ? "current dir" : "all";
+		const scopeLabel = this.excludeCwd ? "other dirs" : this.scope === "current" ? "current dir" : "all";
 		const rootsLabel = this.includeExtraRoots ? "extra roots on" : "extra roots off";
 		const sortLabel = this.sortMode === "relevance" ? "relevance" : "date";
-		const header = `${this.theme.fg("accent", this.theme.bold("Search sessions"))}  ${this.theme.fg(
+		const header = `${this.theme.fg("accent", this.theme.bold(this.title))}  ${this.theme.fg(
 			"dim",
 			`(${this.results.length} sessions · scope: ${scopeLabel} · ${rootsLabel} · sort: ${sortLabel})`,
 		)}`;
@@ -220,7 +233,10 @@ export class SessionSearchPicker implements Component {
 		}
 		lines.push(
 			...new Text(
-				this.theme.fg("dim", "type to search · enter resume · alt+j jump · alt+p preview · tab scope · alt+r roots · ctrl+s sort · esc cancel"),
+				this.theme.fg(
+					"dim",
+					`type to search · enter ${this.selectHint} · alt+j jump · alt+p preview · ${this.excludeCwd ? "" : "tab scope · "}alt+r roots · ctrl+s sort · esc cancel`,
+				),
 				1,
 				0,
 			).render(width),
